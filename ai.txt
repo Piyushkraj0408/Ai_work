@@ -1,0 +1,864 @@
+1) Traffic light
+
+import numpy as np
+import matplotlib.pyplot as plt
+from collections import deque
+
+np.random.seed(42)
+
+def generate_arrivals(time_steps, lanes, arrival_rates):
+    arrivals = np.zeros((time_steps, lanes), dtype=int)
+    for t in range(time_steps):
+        for l in range(lanes):
+            arrivals[t, l] = np.random.poisson(arrival_rates[l])
+    return arrivals
+
+class IntersectionSimulator:
+    def __init__(self, time_steps, lanes=4, service_rate=0.5):
+        self.time_steps = time_steps
+        self.lanes = lanes
+        self.service_rate = service_rate
+
+    def run(self, arrivals, controller):
+        queues = [deque() for _ in range(self.lanes)]
+        service_tokens = [0.0]*self.lanes
+        delays = []
+        running_avg = []
+        total_delay = 0.0
+        departures = 0
+
+        for t in range(self.time_steps):
+            for l in range(self.lanes):
+                for _ in range(arrivals[t, l]):
+                    queues[l].append(t)
+
+            green_lane = controller({'queues': queues, 'time': t, 'service_tokens': service_tokens})
+
+            if green_lane is not None:
+                service_tokens[green_lane] += self.service_rate
+                while service_tokens[green_lane] >= 1.0 and len(queues[green_lane]) > 0:
+                    arrival_time = queues[green_lane].popleft()
+                    depart_time = t + 1
+                    delay = depart_time - arrival_time
+                    delays.append(delay)
+                    total_delay += delay
+                    departures += 1
+                    running_avg.append(total_delay / departures)
+                    service_tokens[green_lane] -= 1.0
+        return delays, running_avg
+
+def fixed_cycle_controller_factory(green_time, lanes):
+    cycle = list(range(lanes))
+    def controller(state):
+        t = state['time']
+        cycle_pos = (t // green_time) % len(cycle)
+        return cycle[cycle_pos]
+    return controller
+
+def adaptive_controller_factory(min_green=3, max_green=15, lanes=4):
+    last = {'lane': 0, 'duration': 0}
+    def controller(state):
+        queues = state['queues']
+        if last['duration'] < min_green:
+            last['duration'] += 1
+            return last['lane']
+        qlens = [len(q) for q in queues]
+        max_lane = int(np.argmax(qlens))
+        if max_lane != last['lane'] and last['duration'] >= min_green:
+            if qlens[max_lane] > qlens[last['lane']] or last['duration'] >= max_green:
+                last['lane'] = max_lane
+                last['duration'] = 1
+                return last['lane']
+        last['duration'] += 1
+        return last['lane']
+    return controller
+
+# Simulation parameters
+time_steps = 3600
+lanes = 4
+arrival_rates = [0.15, 0.10, 0.12, 0.09]
+
+arrivals = generate_arrivals(time_steps, lanes, arrival_rates)
+sim = IntersectionSimulator(time_steps, lanes=lanes, service_rate=0.6)
+
+fixed_controller = fixed_cycle_controller_factory(10, lanes)
+delays_fixed, running_fixed = sim.run(arrivals, fixed_controller)
+
+adaptive_controller = adaptive_controller_factory(min_green=4, max_green=30, lanes=lanes)
+delays_adapt, running_adapt = sim.run(arrivals, adaptive_controller)
+
+def summarize(delays):
+    if len(delays) == 0:
+        return {'count': 0, 'avg_delay': float('nan'), 'median': float('nan')}
+    arr = np.array(delays)
+    return {'count': len(arr), 'avg_delay': arr.mean(), 'median': np.median(arr)}
+
+s_fixed = summarize(delays_fixed)
+s_adapt = summarize(delays_adapt)
+print("Baseline fixed-cycle: departures = {}, avg delay = {:.3f} s, median = {:.3f} s".format(
+    s_fixed['count'], s_fixed['avg_delay'], s_fixed['median']))
+print("Adaptive optimizer:  departures = {}, avg delay = {:.3f} s, median = {:.3f} s".format(
+    s_adapt['count'], s_adapt['avg_delay'], s_adapt['median']))
+
+x_fixed = np.arange(1, len(running_fixed)+1)
+x_adapt = np.arange(1, len(running_adapt)+1)
+
+plt.figure(figsize=(10,5))
+plt.plot(x_fixed, running_fixed, label='Fixed-cycle (running avg delay)')
+plt.plot(x_adapt, running_adapt, label='Adaptive optimizer (running avg delay)')
+plt.xlabel('Number of departures (cars served)')
+plt.ylabel('Running average delay (seconds)')
+plt.title('Running average waiting time: Baseline vs Adaptive Optimizer')
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.show()
+
+
+
+
+
+
+
+
+2)garbage collection routing
+
+import heapq
+
+# ---------------------------------------
+# Dijkstra’s Algorithm for shortest path
+# ---------------------------------------
+def dijkstra(graph, start):
+    dist = {node: float('inf') for node in graph}
+    dist[start] = 0
+    pq = [(0, start)]
+
+    while pq:
+        curr_dist, node = heapq.heappop(pq)
+
+        if curr_dist > dist[node]:
+            continue
+
+        for neigh, weight in graph[node]:
+            new_dist = curr_dist + weight
+            if new_dist < dist[neigh]:
+                dist[neigh] = new_dist
+                heapq.heappush(pq, (new_dist, neigh))
+    return dist
+
+
+# ---------------------------------------
+# Compute total distance of a route
+# ---------------------------------------
+def route_cost(route, dist_from):
+    total = 0
+    for i in range(len(route) - 1):
+        total += dist_from[route[i]][route[i+1]]
+    return total
+
+
+# ---------------------------------------
+# Main Example Graph (simple city map)
+# ---------------------------------------
+graph = {
+    'Depot': [('A', 4), ('B', 2)],
+    'A': [('Depot', 4), ('C', 5), ('D', 10)],
+    'B': [('Depot', 2), ('C', 3)],
+    'C': [('A', 5), ('B', 3), ('D', 4)],
+    'D': [('A', 10), ('C', 4)]
+}
+
+bins = ['A', 'B', 'C', 'D']  # bins to collect
+start = 'Depot'
+speed = 30  # km/h garbage truck
+
+# Precompute shortest paths between all nodes
+dist_from = {node: dijkstra(graph, node) for node in graph}
+
+# ---------------------------------------------------
+# 1. Naive route: Depot → A → B → C → D → Depot
+# ---------------------------------------------------
+naive_route = ['Depot'] + bins + ['Depot']
+naive_distance = route_cost(naive_route, dist_from)
+naive_time = naive_distance / speed
+
+
+# ---------------------------------------------------
+# 2. Optimized route: always visit nearest next bin
+# ---------------------------------------------------
+unvisited = set(bins)
+current = 'Depot'
+optimized_route = ['Depot']
+total_distance = 0
+
+while unvisited:
+    nearest_bin = min(unvisited, key=lambda b: dist_from[current][b])
+    total_distance += dist_from[current][nearest_bin]
+    optimized_route.append(nearest_bin)
+    current = nearest_bin
+    unvisited.remove(nearest_bin)
+
+# return to depot
+total_distance += dist_from[current]['Depot']
+optimized_route.append('Depot')
+
+optimized_time = total_distance / speed
+
+
+# ---------------------------------------
+# PRINT RESULTS
+# ---------------------------------------
+print("\n===== Garbage Collection Routing =====")
+print("Naive Route:", " → ".join(naive_route))
+print(f"Total Distance: {naive_distance} km")
+print(f"Total Time: {naive_time:.2f} hours")
+
+print("\nOptimized Route:", " → ".join(optimized_route))
+print(f"Total Distance: {total_distance} km")
+print(f"Total Time: {optimized_time:.2f} hours")
+
+reduction = ((naive_distance - total_distance) / naive_distance) * 100
+print(f"\nEfficiency Improved: {reduction:.2f}%")
+
+
+
+
+
+
+
+
+
+3)Smart parking allocation
+
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.optimize import linear_sum_assignment
+
+# -----------------------------
+#  Smart Parking Allocation
+# -----------------------------
+
+# Number of parking spots (rows x cols grid)
+rows, cols = 5, 5
+num_spots = rows * cols
+
+# Generate grid coordinates for parking spots
+spots = [(i, j) for i in range(rows) for j in range(cols)]
+spots = np.array(spots)
+
+# Simulate car arrival points around the parking area
+# (Cars appear around edges of the parking lot)
+num_cars = 30
+cars = np.random.randint(0, max(rows, cols), (num_cars, 2))
+
+# Build cost matrix (distance from each car to each spot)
+cost_matrix = np.zeros((num_cars, num_spots))
+
+for i, car in enumerate(cars):
+    for j, spot in enumerate(spots):
+        cost_matrix[i][j] = np.linalg.norm(car - spot)   # Euclidean distance
+
+# Apply Hungarian Algorithm
+row_ind, col_ind = linear_sum_assignment(cost_matrix)
+
+# Track which spots are used
+usage_count = np.zeros(num_spots)
+for spot_index in col_ind:
+    usage_count[spot_index] += 1
+
+# Convert to 2D heatmap grid
+heatmap = usage_count.reshape(rows, cols)
+
+# -----------------------------
+#  Plot Heatmap
+# -----------------------------
+plt.figure(figsize=(6, 5))
+plt.title("Parking Spot Usage Heatmap")
+plt.imshow(heatmap, cmap="hot", interpolation="nearest")
+plt.colorbar(label="Usage Count")
+plt.xlabel("Column")
+plt.ylabel("Row")
+plt.show()
+
+# Print assignment summary
+print("Total Cars:", num_cars)
+print("Total Spots:", num_spots)
+print("Optimal Assignments Completed:", len(row_ind))
+
+
+
+
+
+
+
+
+4)Water supply optimizer
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+# ----------------------------
+# Water Supply Optimizer
+# ----------------------------
+
+# Total water available from main tank (litres per minute)
+total_supply = 200
+
+# Number of houses
+num_houses = 8
+
+# Each house has min and max required flow (litres per minute)
+min_flow = np.random.randint(10, 20, num_houses)
+max_flow = min_flow + np.random.randint(10, 30, num_houses)
+
+print("Min flow:", min_flow)
+print("Max flow:", max_flow)
+
+# Initial equal allocation
+allocation = np.full(num_houses, total_supply / num_houses)
+
+# Apply constraints
+for i in range(num_houses):
+    # Clamp between min and max allowed flow
+    allocation[i] = np.clip(allocation[i], min_flow[i], max_flow[i])
+
+# After clamping, we must adjust so the total remains equal to supply
+current_sum = np.sum(allocation)
+
+# Scale all flows proportionally to match available water
+scaling_factor = total_supply / current_sum
+allocation = allocation * scaling_factor
+
+# Final distribution
+print("\nFinal Water Distribution (L/min):")
+for i in range(num_houses):
+    print(f"House {i+1}: {allocation[i]:.2f}")
+
+# ----------------------------
+# Plotting Distribution Chart
+# ----------------------------
+plt.figure(figsize=(8, 5))
+plt.title("Water Flow Distribution to Houses")
+plt.bar(range(1, num_houses + 1), allocation)
+plt.xlabel("House Number")
+plt.ylabel("Water Flow (L/min)")
+plt.grid(axis='y', linestyle='--', alpha=0.5)
+plt.show()
+
+
+
+
+
+
+5)Energy distribution
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+# --------------------------------------------
+# Energy Distribution Agents (Rule-Based)
+# --------------------------------------------
+
+np.random.seed(42)
+
+# Number of buildings
+num_buildings = 10
+
+# Power demand for each building (kW)
+demand = np.random.randint(20, 80, num_buildings)
+
+# Initial supply (not balanced)
+initial_supply = demand + np.random.randint(-20, 20, num_buildings)
+
+# Ensure no negative supply
+initial_supply = np.clip(initial_supply, 0, None)
+
+# -------------------------------
+# Load imbalance calculation
+# -------------------------------
+def imbalance(supply, demand):
+    return np.sum(np.abs(supply - demand))
+
+initial_imbalance = imbalance(initial_supply, demand)
+
+# -------------------------------
+# Rule-Based Balancing Logic
+# -------------------------------
+supply = initial_supply.copy()
+
+for _ in range(50):  # iterate agents multiple times
+    for i in range(num_buildings):
+        diff = supply[i] - demand[i]
+
+        # If overloaded → give energy to neighbors
+        if diff > 5:
+            supply[i] -= 2
+            supply[(i+1) % num_buildings] += 1
+            supply[(i-1) % num_buildings] += 1
+
+        # If underloaded → borrow from neighbors
+        elif diff < -5:
+            supply[i] += 1
+            supply[(i+1) % num_buildings] -= 0.5
+            supply[(i-1) % num_buildings] -= 0.5
+
+# Final imbalance after balancing
+final_imbalance = imbalance(supply, demand)
+
+# Efficiency = how much imbalance reduced
+efficiency = (initial_imbalance - final_imbalance) / initial_imbalance * 100
+
+# -------------------------------
+# Plot Efficiency
+# -------------------------------
+plt.figure(figsize=(7, 5))
+plt.title("Energy Load Balance Efficiency")
+plt.bar(["Initial Imbalance", "Final Imbalance"], [initial_imbalance, final_imbalance])
+plt.ylabel("Total Imbalance (kW deviation)")
+plt.grid(axis='y', linestyle='--', alpha=0.4)
+plt.show()
+
+print("Initial imbalance:", initial_imbalance)
+print("Final imbalance:", final_imbalance)
+print(f"Load Balance Efficiency Improved by: {efficiency:.2f}%")
+
+
+
+
+
+
+
+
+6)emergency response
+
+
+
+import numpy as np
+
+# -------------------------------
+# EASY EMERGENCY DISPATCH CODE
+# Nearest vehicle to each incident
+# -------------------------------
+
+np.random.seed(1)
+
+num_vehicles = 4
+num_incidents = 6
+
+# Random positions (x, y)
+vehicles = np.random.randint(0, 50, (num_vehicles, 2))
+incidents = np.random.randint(0, 50, (num_incidents, 2))
+
+def distance(a, b):
+    return np.linalg.norm(a - b)
+
+response_times = []
+
+print("\n--- Emergency Response Assignments ---")
+for i in range(num_incidents):
+    inc = incidents[i]
+
+    # compute distance from all vehicles
+    dists = [distance(vehicles[v], inc) for v in range(num_vehicles)]
+
+    # choose nearest vehicle
+    best_vehicle = np.argmin(dists)
+    best_dist = dists[best_vehicle]
+
+    print(f"Incident {i+1} at {inc} → Vehicle {best_vehicle+1} at {vehicles[best_vehicle]}  (time={best_dist:.2f})")
+
+    response_times.append(best_dist)
+
+# average response time
+avg = np.mean(response_times)
+
+print("\nAverage response time:", round(avg, 2))
+
+
+
+
+
+7)Pollution
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+# -----------------------------
+# Pollution Control Monitor Grid
+# -----------------------------
+
+np.random.seed(42)
+
+grid_size = 10
+steps = 50
+
+# pollution grid
+pollution = np.random.randint(5, 15, (grid_size, grid_size))
+
+# threshold for alert
+ALERT_LEVEL = 20
+
+pollution_history = []
+
+for t in range(steps):
+
+    # Random pollution events
+    for _ in range(5):
+        x, y = np.random.randint(0, grid_size, 2)
+        pollution[x, y] += np.random.randint(5, 15)
+
+    # Agents check each cell
+    for i in range(grid_size):
+        for j in range(grid_size):
+            if pollution[i, j] > ALERT_LEVEL:
+                # mitigation: reduce pollution
+                pollution[i, j] -= 10  # simple cleanup action
+
+    # ensure pollution never negative
+    pollution = np.clip(pollution, 0, None)
+
+    # track overall pollution level
+    pollution_history.append(np.mean(pollution))
+
+# -----------------------------
+# Plot pollution over time
+# -----------------------------
+plt.figure(figsize=(7, 4))
+plt.plot(pollution_history, linewidth=2)
+plt.title("Average Pollution Level Over Time")
+plt.xlabel("Time Step")
+plt.ylabel("Pollution Level")
+plt.grid(True)
+plt.show()
+
+print("Simulation complete.")
+
+
+
+
+
+8)Samrtbus routing
+
+import heapq
+import numpy as np
+
+# -----------------------------
+# Simple City Graph
+# -----------------------------
+# Each node is a bus stop.
+# Edges represent travel time between stops.
+
+graph = {
+    'A': {'B': 4, 'C': 2},
+    'B': {'A': 4, 'D': 5},
+    'C': {'A': 2, 'D': 8, 'E': 10},
+    'D': {'B': 5, 'C': 8, 'E': 2},
+    'E': {'C': 10, 'D': 2}
+}
+
+# passenger counts at each stop
+passengers = {
+    'A': 5,
+    'B': 10,
+    'C': 4,
+    'D': 12,
+    'E': 6
+}
+
+
+# ----------------------------------------
+# Dijkstra Shortest Path Algorithm
+# ----------------------------------------
+def dijkstra(graph, start, end):
+    pq = [(0, start, [])]  # (distance, node, path)
+    visited = set()
+
+    while pq:
+        dist, node, path = heapq.heappop(pq)
+
+        if node in visited:
+            continue
+        visited.add(node)
+
+        path = path + [node]
+
+        if node == end:
+            return dist, path
+
+        for neighbor, cost in graph[node].items():
+            if neighbor not in visited:
+                heapq.heappush(pq, (dist + cost, neighbor, path))
+
+    return float('inf'), []
+
+
+# ----------------------------------------
+# Scenario: bus goes from A → E
+# ----------------------------------------
+
+start = 'A'
+end = 'E'
+
+# 1. OLD (random) route
+old_route = ['A', 'B', 'D', 'E']
+old_distance = 4 + 5 + 2   # A-B + B-D + D-E
+
+# Passenger wait time = distance × passengers at stop
+old_total_wait = sum(passengers[s] * (i+1) for i, s in enumerate(old_route))
+
+# 2. NEW optimized route
+new_distance, new_route = dijkstra(graph, start, end)
+
+# passenger wait: shorter route = less waiting
+new_total_wait = sum(passengers[s] * (i+1) for i, s in enumerate(new_route))
+
+# ----------------------------------------
+# Output
+# ----------------------------------------
+print("\n--- Smart Bus Routing Optimization ---")
+
+print("Old Route:", old_route)
+print("Old Route Distance:", old_distance)
+print("Old Total Passenger Wait:", old_total_wait)
+
+print("\nOptimized Route:", new_route)
+print("New Route Distance:", new_distance)
+print("New Total Passenger Wait:", new_total_wait)
+
+reduction = old_total_wait - new_total_wait
+print("\nPassenger Wait Time Reduced By:", reduction)
+
+
+
+
+
+
+9)Waste segregation
+
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.metrics import accuracy_score
+
+# ----------------------------------------
+# Sample Waste Dataset (features)
+# ----------------------------------------
+# Each row = [weight, size, moisture, chemical_score]
+# Labels: 0 = Organic, 1 = Recyclable, 2 = Hazardous
+
+np.random.seed(42)
+
+num_samples = 300
+
+# Generate synthetic features
+weight = np.random.uniform(10, 300, num_samples)
+size = np.random.uniform(1, 20, num_samples)
+moisture = np.random.uniform(0, 1, num_samples)
+chemical = np.random.uniform(0, 1, num_samples)
+
+X = np.vstack([weight, size, moisture, chemical]).T
+
+# Generate labels
+y = []
+for w, s, m, c in X:
+    if m > 0.7:       # wet → organic
+        y.append(0)
+    elif c > 0.6:     # chemical → hazardous
+        y.append(2)
+    else:             # rest → recyclable
+        y.append(1)
+
+y = np.array(y)
+
+# ----------------------------------------
+# Train/Test Split
+# ----------------------------------------
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.3, random_state=42
+)
+
+# ----------------------------------------
+# Train Classifier
+# ----------------------------------------
+model = DecisionTreeClassifier()
+model.fit(X_train, y_train)
+
+# ----------------------------------------
+# Predict & Accuracy
+# ----------------------------------------
+y_pred = model.predict(X_test)
+acc = accuracy_score(y_test, y_pred)
+
+print("\n--- Waste Segregation AI ---")
+print("Classification Accuracy:", round(acc * 100, 2), "%")
+
+
+
+
+
+
+10)Smartlight energy saver
+
+
+import numpy as np
+
+# ------------------------------------------
+# Streetlight Energy Saver Simulation
+# ------------------------------------------
+
+np.random.seed(42)
+
+num_lights = 20
+steps = 50
+
+# brightness: 0 = off, 1 = dim, 2 = bright
+brightness = np.ones(num_lights)  # start dim
+
+energy_use = []
+energy_baseline = []
+
+for t in range(steps):
+
+    # Random motion detection (True/False)
+    # Movement at 20% probability
+    motion = np.random.rand(num_lights) < 0.2
+
+    for i in range(num_lights):
+        if motion[i]:
+            brightness[i] = 2   # bright if movement
+        else:
+            brightness[i] = 1   # dim otherwise
+
+    # Energy consumption
+    # bright = 2 units, dim = 1 unit
+    energy_now = np.sum(brightness)
+    energy_use.append(energy_now)
+
+    # Baseline: all lights always bright
+    energy_baseline.append(num_lights * 2)
+
+# ------------------------------------------
+# Calculate total energy saved
+# ------------------------------------------
+
+total_actual = sum(energy_use)
+total_baseline = sum(energy_baseline)
+
+energy_saved = total_baseline - total_actual
+percent_saved = energy_saved / total_baseline * 100
+
+print("\n--- Streetlight Energy Saver ---")
+print("Total baseline energy:", total_baseline)
+print("Total actual energy:", total_actual)
+print("Energy saved:", energy_saved)
+print(f"Energy saved percentage: {percent_saved:.2f}%")
+
+
+
+
+
+
+
+
+1) traffic light easy code
+
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+np.random.seed(42)
+
+# ------------------------------
+# Generate arrival cars per lane
+# ------------------------------
+def generate_arrivals(T, lanes, rates):
+    arr = np.zeros((T, lanes), dtype=int)
+    for t in range(T):
+        for l in range(lanes):
+            arr[t, l] = np.random.poisson(rates[l])
+    return arr
+
+# ------------------------------
+# Run Traffic Signal Simulation
+# ------------------------------
+def run_simulation(arrivals, controller, service_rate=1.0):
+    T, lanes = arrivals.shape
+    queues = [[] for _ in range(lanes)]
+    delays = []
+    running_avg = []
+    total = 0
+
+    for t in range(T):
+
+        # Add incoming cars
+        for l in range(lanes):
+            for _ in range(arrivals[t,l]):
+                queues[l].append(t)
+
+        green = controller(t, queues)   # which lane gets green
+
+        # Serve 1 car if present
+        if queues[green]:
+            arrival = queues[green].pop(0)
+            delay = (t + 1) - arrival
+            delays.append(delay)
+            total += delay
+            running_avg.append(total/len(delays))
+
+    return delays, running_avg
+
+# ------------------------------
+# Fixed cycle controller
+# ------------------------------
+def fixed_controller_factory(green_time, lanes):
+    def ctrl(t, queues):
+        return (t // green_time) % lanes
+    return ctrl
+
+# ------------------------------
+# Simple Adaptive Controller
+# Green = lane with longest queue
+# ------------------------------
+def adaptive_controller(t, queues):
+    qlens = [len(q) for q in queues]
+    return int(np.argmax(qlens))
+
+# ------------------------------
+# Run the simulation
+# ------------------------------
+T = 2000
+lanes = 4
+rates = [0.15, 0.10, 0.12, 0.09]
+
+arrivals = generate_arrivals(T, lanes, rates)
+
+# Controllers
+fixed_ctrl = fixed_controller_factory(10, lanes)
+
+delays_fixed, avg_fixed = run_simulation(arrivals, fixed_ctrl)
+delays_adapt, avg_adapt = run_simulation(arrivals, adaptive_controller)
+
+# ------------------------------
+# Print Summary
+# ------------------------------
+print("Fixed-cycle Avg Delay :", np.mean(delays_fixed))
+print("Adaptive Avg Delay    :", np.mean(delays_adapt))
+
+# ------------------------------
+# Plot Comparison
+# ------------------------------
+plt.plot(avg_fixed, label="Fixed-cycle")
+plt.plot(avg_adapt, label="Adaptive")
+plt.xlabel("Departures")
+plt.ylabel("Running average delay (seconds)")
+plt.title("Traffic Light Optimization (Easy Version)")
+plt.legend()
+plt.grid(True)
+plt.show()
+
+
+
+
+
+
+
